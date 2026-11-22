@@ -24,6 +24,12 @@ A separate personal-wakeup sample on the small initial scope delivered ten ordin
 
 **Release limitation:** a device's first download, any download after a key update, ownership transfer or restore, and the Android background reminder worker still use complete heads. A long-offline device receives all its changes in one response. Restoring a server backup older than a device's synced state makes that device stop with an error until it reconnects; operators should treat such a restore as a re-download for every native client. Do not promise sub-two-second large-account sync or broad hosted capacity from loopback measurements; representative existing-data beta measurements are still required. After each download the app still rebuilds and validates its whole local dataset; measure that before claiming large-account app latency.
 
+## Quota refusal and mobile recovery
+
+The SDK can keep the exact signed personal upload and its pending edits queued while accepting and persisting authenticated downloads after a scope or history quota refusal. The newly downloaded values are available as a projection with the pending local edits; this is not a successful upload. Clients should present the quota block separately from offline and successful sync. The existing string-only sync API is retained; the detailed result preserves status and reason codes and identifies verified downloads when uploads are blocked. Older app bundles must update their pinned SDK before this behavior is active.
+
+The first download, long-offline catch-up after pruning, and full downloads after scope changes still need physical-device acceptance at representative account sizes and on poor connections. Evaluate paginated or resumable snapshots separately without relaxing signature, cursor, or rollback checks. A lost response during session refresh still requires reauthentication; retrying refresh safely needs a separately reviewed design that preserves refresh-token replay detection. Test that reauthentication retains local edits.
+
 ## Fresh-context review
 
 A separate agent reviewed the client/server changes and ran native41/41 and SDK 15/15 checks. Fixed findings: five-second idle personal polling (host now uses 60 seconds), omitted legal documents in backup bundles, and restored public-document permissions for container UID 1001. Config/dump files remain private. No additional scoped compatibility or account-isolation finding was reported. This review is not independent specialist cryptographic review.

@@ -54,6 +54,29 @@ const assertHeadFollows = (held: PlainHead | undefined, next: PlainHead): void =
   if (next.revision === held.revision && !same(held, next))
     throw new Error(SYNC_HISTORY_CHANGED);
 };
+const isAggregateQuota = (error: unknown): error is AccountApiError =>
+  error instanceof AccountApiError &&
+  error.status === 413 &&
+  (error.code === 'SYNC_SCOPE_QUOTA' ||
+    error.code === 'SYNC_HISTORY_QUOTA' ||
+    (!error.code &&
+      /^Encrypted (scope|history) quota reached; local changes are retained$/.test(
+        error.message,
+      )));
+
+/** The latest authenticated download was saved; outgoing writes remain queued. */
+export class SyncQuotaBlockedError extends AccountApiError {
+  readonly verifiedPull = true;
+  constructor(error: AccountApiError) {
+    super(error.status, error.message, error.code);
+  }
+}
+export const isSyncQuotaBlocked = (error: unknown): error is SyncQuotaBlockedError =>
+  error instanceof SyncQuotaBlockedError;
+
+const asError = (error: unknown, fallback: string): Error =>
+  error instanceof Error ? error : new Error(fallback);
+
 const UPLOAD_BODY_LIMIT = 8 * 1024 * 1024;
 // WebCrypto signs with a raw 64-byte P-256 signature, encoded without base64url padding.
 const EMPTY_MUTATION_SIGNATURE = 'A'.repeat(86);
@@ -75,7 +98,7 @@ export class SyncClient {
   state!: SyncState;
   private readonly queues = new Map<string, Promise<unknown>>();
   private persistence: Promise<void> = Promise.resolve();
-  private scopeErrors: Record<string, string> = {};
+  private scopeErrors: Record<string, Error> = {};
   constructor(
     readonly account: AccountClient,
     private readonly storage: StateStorage,
@@ -418,8 +441,7 @@ export class SyncClient {
               this.preserveInterruptedSetup(local, scope);
               return scope;
             } catch (error) {
-              this.scopeErrors[scope.id] =
-                error instanceof Error ? error.message : 'Scope authentication failed';
+              this.scopeErrors[scope.id] = asError(error, 'Scope authentication failed');
               return null;
             }
           }, scope.id),
@@ -430,7 +452,7 @@ export class SyncClient {
           .filter((scope) => !known.has(scope.info.id))
           .map((scope) => {
             if (scope.info.kind === 'personal' && scope.info.state === 'active') {
-              this.scopeErrors[scope.info.id] = SYNC_HISTORY_CHANGED;
+              this.scopeErrors[scope.info.id] = new Error(SYNC_HISTORY_CHANGED);
               return;
             }
             return this.markRevoked(scope.info.id);
@@ -526,6 +548,18 @@ export class SyncClient {
     scope: LocalScope,
     showUploadDrafts: boolean,
   ): Record<string, PlainHead> {
+    if (scope.uncertain && scope.quotaBlocked === scope.uncertain.mutationId) {
+      // View a three-way merge against the downloaded heads without changing the
+      // exact outbox or the intent it acknowledges. The retry may still commit.
+      const projected = { ...scope, intents: structuredClone(scope.intents) };
+      this.rebase(
+        projected,
+        scope.heads,
+        scope.info.generation === scope.uncertain.generation,
+        false,
+      );
+      scope = projected;
+    }
     const heads = structuredClone(scope.heads);
     if (showUploadDrafts) {
       for (const draft of scope.conflicts) {
@@ -715,6 +749,7 @@ export class SyncClient {
     scope: LocalScope,
     remote: Record<string, PlainHead>,
     sameGeneration = true,
+    keepDrafts = true,
   ): void {
     const projected = structuredClone(remote);
     const taskLocations =
@@ -732,7 +767,7 @@ export class SyncClient {
             !hasDifferentTaskTimeLocation(change, taskLocations)
           )
             return true;
-          this.draft(scope, change.entityId, change.value, 'deleted');
+          if (keepDrafts) this.draft(scope, change.entityId, change.value, 'deleted');
           return false;
         });
       scope.intents = scope.intents.filter((intent) => intent.changes.length);
@@ -747,13 +782,14 @@ export class SyncClient {
           !c.deleted &&
           !(c.restore && c.base?.deleted && c.base.revision === target.revision)
         ) {
-          this.draft(scope, c.entityId, c.value, 'deleted');
+          if (keepDrafts) this.draft(scope, c.entityId, c.value, 'deleted');
           c.deleted = true;
           delete c.restore;
           c.value = null;
         } else if (!c.deleted) {
           const merged = mergeRecord(c.base?.value, c.value, target?.value);
-          if (merged.conflict) this.draft(scope, c.entityId, c.value, 'overlap');
+          if (keepDrafts && merged.conflict)
+            this.draft(scope, c.entityId, c.value, 'overlap');
           c.value = merged.value;
         }
         c.base = target ?? null;
@@ -794,6 +830,14 @@ export class SyncClient {
         );
     for (const write of mutation.writes) {
       const h = write.record.header;
+      // A pull during quota recovery can already have installed the same or a
+      // newer authenticated record. Never roll that record back on a receipt.
+      if (
+        scope.quotaBlocked === mutation.mutationId &&
+        (h.generation !== scope.info.generation ||
+          (scope.heads[h.entityId]?.revision ?? 0) >= h.revision)
+      )
+        continue;
       const payload = (await decryptRecord(
         write.record,
         h,
@@ -819,6 +863,7 @@ export class SyncClient {
     scope.intents.shift();
     delete scope.uncertain;
     delete scope.uncertainKey;
+    delete scope.quotaBlocked;
     await this.save();
   }
   async syncScope(scopeId: string): Promise<void> {
@@ -861,6 +906,7 @@ export class SyncClient {
       }
       if (receipt.counter !== mutation.counter - 1) throw error;
       holdRejectedWrites(scope, indices);
+      delete scope.quotaBlocked;
       await this.save();
       return true;
     }
@@ -905,6 +951,7 @@ export class SyncClient {
     scope.counter = receipt.counter;
     delete scope.uncertain;
     delete scope.uncertainKey;
+    delete scope.quotaBlocked;
     await this.save();
   }
   private async sync(scopeId: string): Promise<void> {
@@ -912,6 +959,7 @@ export class SyncClient {
     if (!scope) throw new Error('Unknown sync scope');
     this.assertScopeBoundary(scope.info, scope.key);
     for (let attempt = 0; attempt < 3; attempt++) {
+      let quotaError: SyncQuotaBlockedError | undefined;
       if (scope.uncertain) {
         if (
           scope.info.kind === 'personal' &&
@@ -928,7 +976,14 @@ export class SyncClient {
           try {
             await this.acknowledge(scope);
           } catch (error) {
-            await this.resolveRejectedAttempt(scope, error);
+            if (canHoldUpload(scope) && isAggregateQuota(error)) {
+              // Body was valid but capacity is currently exhausted. Preserve the
+              // exact signed attempt and allow the authenticated pull below.
+              quotaError = new SyncQuotaBlockedError(error);
+              scope.quotaBlocked = scope.uncertain!.mutationId;
+            } else {
+              await this.resolveRejectedAttempt(scope, error);
+            }
           }
         }
       }
@@ -977,7 +1032,9 @@ export class SyncClient {
         const changed = await this.openSnapshot(response, scope.key, scope.heads);
         for (const head of Object.values(changed))
           assertHeadFollows(scope.heads[head.entityId], head);
-        this.rebase(scope, { ...scope.heads, ...changed });
+        const remote = { ...scope.heads, ...changed };
+        if (quotaError) scope.heads = remote;
+        else this.rebase(scope, remote);
       } else if ('heads' in response) {
         const remote = await this.openSnapshot(response, scope.key);
         // Within one generation heads are never removed and revisions only grow, so a
@@ -989,7 +1046,9 @@ export class SyncClient {
               throw new Error('Sync server omitted a record this device already has');
             assertHeadFollows(held, current);
           }
-        this.rebase(scope, remote, response.scope.generation === previous.generation);
+        if (quotaError) scope.heads = remote;
+        else
+          this.rebase(scope, remote, response.scope.generation === previous.generation);
         scope.downloaded = true;
       } else if (previous.epoch !== response.scope.epoch)
         throw new Error('Key update requires a complete snapshot');
@@ -1007,6 +1066,7 @@ export class SyncClient {
         scope.intents = [];
       }
       await this.save();
+      if (quotaError) throw quotaError;
       if (scope.info.state === 'rotating') {
         if (
           (scope.info.rotation?.controllerId ?? scope.info.ownerId) === this.accountId
@@ -1041,6 +1101,11 @@ export class SyncClient {
         try {
           await this.acknowledge(scope);
         } catch (error) {
+          if (canHoldUpload(scope) && isAggregateQuota(error)) {
+            scope.quotaBlocked = mutation.mutationId;
+            await this.save();
+            throw new SyncQuotaBlockedError(error);
+          }
           if (!(await this.resolveRejectedAttempt(scope, error))) break;
         }
       }
@@ -1049,15 +1114,25 @@ export class SyncClient {
     throw new Error('Concurrent changes are still arriving; local changes remain queued');
   }
   async syncAll(): Promise<Record<string, string>> {
+    return Object.fromEntries(
+      Object.entries(await this.syncAllDetailed()).map(([id, error]) => [
+        id,
+        error.message,
+      ]),
+    );
+  }
+
+  /** Preserve status/code for callers that distinguish upload blocks, auth, and offline. */
+  async syncAllDetailed(): Promise<Record<string, Error>> {
     const infos = await this.refreshScopes();
-    const errors: Record<string, string> = { ...this.scopeErrors };
+    const errors: Record<string, Error> = { ...this.scopeErrors };
     for (const scope of infos) {
       try {
         await this.syncScope(scope.id);
         if (scope.ownerId === this.accountId && scope.kind === 'project')
           await this.provision(scope.id);
       } catch (error) {
-        errors[scope.id] = error instanceof Error ? error.message : 'Sync failed';
+        errors[scope.id] = asError(error, 'Sync failed');
       }
     }
     return errors;

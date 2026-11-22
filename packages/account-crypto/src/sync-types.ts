@@ -151,6 +151,8 @@ export interface LocalScope {
   intents: Intent[];
   uncertain?: Mutation;
   uncertainKey?: string;
+  /** Mutation ID of the exact unacknowledged attempt blocked by aggregate quota. */
+  quotaBlocked?: string;
   conflicts: ConflictDraft[];
   /** Mutation id at `info.sequence`, sent with change requests to detect a rewritten history. */
   cursorMutationId?: string;

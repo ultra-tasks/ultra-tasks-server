@@ -4,6 +4,7 @@ import {
   AccountClient,
   AccountApiError,
   SyncClient,
+  isSyncQuotaBlocked,
   sign,
   type SyncState,
   type StateStorage,
@@ -437,6 +438,93 @@ describe('native encrypted personal sync and project sharing', () => {
     expect(storage.value!.scopes[id].uncertain).toEqual(saved.uncertain);
     expect(storage.value!.scopes[id].intents).toEqual(saved.intents);
   }, 30000);
+  it('downloads unrelated and non-overlapping edits while retaining the exact quota-blocked outbox', async () => {
+    harness = await createHarness();
+    const { client: account } = await harness.register();
+    const writer = (await device(account)).client;
+    const receiver = await device(account);
+    const id = await writer.createScope('personal');
+    const record = (entityId: string, value: object) => ({
+      entityId,
+      entityType: 'personal.task',
+      value,
+    });
+    await writer.edit(id, [
+      record('filler', { title: 'filler' }),
+      record('unrelated', { title: 'original' }),
+      record('overlap', { title: 'original', isDone: false }),
+    ]);
+    await writer.syncScope(id);
+    expect(await receiver.client.syncAllDetailed()).toEqual({});
+    // Charge a pre-existing head toward the limit without allocating 32 MiB.
+    await harness.db.$executeRaw(
+      Prisma.sql`UPDATE ultra_record_heads SET bytes=${32 * 1024 * 1024 - 4096} WHERE scope_id=${id} AND entity_id='filler'`,
+    );
+    const local = record('overlap', { title: 'x'.repeat(8192), isDone: false });
+    await receiver.client.edit(id, [local]);
+    const initialError = (await receiver.client.syncAllDetailed())[id];
+    expect(isSyncQuotaBlocked(initialError)).toBe(true);
+    expect(initialError).toMatchObject({
+      status: 413,
+      code: 'SYNC_SCOPE_QUOTA',
+      verifiedPull: true,
+    });
+    const blocked = receiver.storage.value!.scopes[id];
+    expect(blocked.uncertain).toBeDefined();
+
+    await writer.edit(id, [record('unrelated', { title: 'updated!' })]);
+    await writer.syncScope(id);
+    const restarted = (await device(account, receiver.storage)).client;
+    const pullError = (await restarted.syncAllDetailed())[id];
+    expect(isSyncQuotaBlocked(pullError)).toBe(true);
+    const caughtUp = receiver.storage.value!.scopes[id];
+    expect(caughtUp.info.sequence).toBeGreaterThan(blocked.info.sequence);
+    expect(caughtUp.uncertain).toEqual(blocked.uncertain);
+    expect(caughtUp.intents).toEqual(blocked.intents);
+    expect(restarted.records(id).unrelated.value).toEqual({ title: 'updated!' });
+
+    // A conflicting base revision reconciles the receipt and creates a merged
+    // attempt. It is still blocked until capacity becomes available.
+    await writer.edit(id, [record('overlap', { title: 'original', isDone: true })]);
+    await writer.syncScope(id);
+    expect(isSyncQuotaBlocked((await restarted.syncAllDetailed())[id])).toBe(true);
+    expect(restarted.records(id).overlap.value).toEqual({
+      title: 'x'.repeat(8192),
+      isDone: true,
+    });
+    await harness.db.$executeRaw(
+      Prisma.sql`UPDATE ultra_record_heads SET bytes=${1024} WHERE scope_id=${id} AND entity_id='filler'`,
+    );
+    expect(await restarted.syncAllDetailed()).toEqual({});
+    await writer.syncScope(id);
+    expect(writer.records(id).overlap.value).toEqual({
+      title: 'x'.repeat(8192),
+      isDone: true,
+    });
+    expect(receiver.storage.value!.scopes[id]).toMatchObject({ intents: [] });
+    expect(receiver.storage.value!.scopes[id].quotaBlocked).toBeUndefined();
+  }, 30000);
+
+  it('preserves structured per-scope server errors without changing the legacy API', async () => {
+    harness = await createHarness();
+    const { client: owner } = await harness.register();
+    const { client } = await device(owner);
+    const id = await client.createScope('personal');
+    const received = new AccountApiError(503, 'Temporarily unavailable', 'UPSTREAM_BUSY');
+    const failing = new AccountClient((path, ...args) => {
+      if (path.endsWith('/snapshot')) return Promise.reject(received);
+      return harness.transport(path, ...args);
+    });
+    failing.adoptTokens(owner.tokens!);
+    failing.capabilities = owner.capabilities;
+    failing.account = owner.account;
+    failing.bundle = owner.bundle;
+    failing.unlocked = owner.unlocked;
+    const { client: reader } = await device(failing);
+    expect((await reader.syncAllDetailed())[id]).toBe(received);
+    expect(await reader.syncAll()).toEqual({ [id]: received.message });
+  }, 30000);
+
   it('holds only the rejected record after a lost response and syncs subsequent edits', async () => {
     harness = await createHarness();
     const { client: account } = await harness.register();

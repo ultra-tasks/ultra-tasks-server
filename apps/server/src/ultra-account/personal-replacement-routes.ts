@@ -275,6 +275,7 @@ export const registerPersonalReplacement = ({
         throw new AccountError(
           413,
           'Encrypted history quota reached; local changes are retained',
+          'SYNC_HISTORY_QUOTA',
         );
       const old = await snapshot(tx, scope);
       await tx.$executeRaw(

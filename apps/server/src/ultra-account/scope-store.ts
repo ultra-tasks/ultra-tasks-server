@@ -332,6 +332,7 @@ export const commitMutation = async (
     throw new AccountError(
       413,
       'Encrypted scope quota reached; local changes are retained',
+      'SYNC_SCOPE_QUOTA',
     );
   await db.$executeRaw(
     Prisma.sql`DELETE FROM ultra_scope_mutations m WHERE m.scope_id=${scope.id} AND m.created_at<${BigInt(Date.now() - 30 * 86400000)} AND NOT EXISTS (SELECT 1 FROM ultra_record_heads h WHERE h.scope_id=m.scope_id AND h.mutation_id=m.id)`,
@@ -347,6 +348,7 @@ export const commitMutation = async (
     throw new AccountError(
       413,
       'Encrypted history quota reached; local changes are retained',
+      'SYNC_HISTORY_QUOTA',
     );
   const sequence = scope.sequence + 1;
   await db.$executeRaw(
