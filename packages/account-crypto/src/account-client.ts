@@ -118,6 +118,15 @@ const DEVICE_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const CAPABILITIES_MAX_AGE = 600000;
 const validDeviceToken = (value?: string): string | undefined =>
   value !== undefined && DEVICE_TOKEN.test(value) ? value : undefined;
+/** The request deadline elapsed; unlike a network error, it doesn't imply disconnection. */
+export class AccountTransportTimeoutError extends TypeError {
+  readonly code = 'ACCOUNT_HTTP_TIMEOUT';
+  constructor() {
+    super('Account server request timed out');
+    this.name = 'AccountTransportTimeoutError';
+  }
+}
+
 export const httpTransport =
   (baseUrl: string, timeoutMs = 30000): Transport =>
   async (path, body, accessToken, method = body ? 'POST' : 'GET') => {
@@ -152,8 +161,7 @@ export const httpTransport =
         );
       return result;
     } catch (error) {
-      if (controller.signal.aborted)
-        throw new TypeError('Account server request timed out');
+      if (controller.signal.aborted) throw new AccountTransportTimeoutError();
       throw error;
     } finally {
       clearTimeout(timer);
