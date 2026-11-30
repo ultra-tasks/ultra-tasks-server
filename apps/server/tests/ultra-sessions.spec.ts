@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Prisma } from '@prisma/client';
-import { createHarness } from './ultra-account.helper';
+import { createHarness, password } from './ultra-account.helper';
 import { NO_ABSOLUTE_EXPIRY, digest } from '../src/ultra-account/security';
 import { encodeRefresh } from '../src/ultra-account/refresh-token';
+import { AccountClient } from '@ultra-tasks/account-crypto/client';
 import { randomKey } from '@ultra-tasks/account-crypto';
 
 // Production-strength Argon2/OPAQUE can exceed the default 5s under parallel suite load.
@@ -97,6 +98,52 @@ describe.each(['native', 'better-auth'] as const)(
       );
       await expect(scopes(renewed.accessToken)).rejects.toMatchObject({ status: 401 });
       await expect(rotate(renewed.refreshToken)).rejects.toMatchObject({ status: 401 });
+    });
+
+    it('keeps an iOS session after years offline and still enforces revocation', async () => {
+      await h.register();
+      const phone = new AccountClient((path, body, access, method) =>
+        h.transport(
+          path,
+          path === '/login/finish' ? { ...body, clientFeatures: ['iosKeychain'] } : body,
+          access,
+          method,
+        ),
+      );
+      await phone.login('alice@example.test', password, 'Ultra Tasks (ios)');
+      const issued = await session();
+      freeze();
+      advance(1500 * DAY);
+      await phone.request('/me');
+      advance(1500 * DAY);
+      await phone.request('/me');
+      expect((await session()).auth_at).toBe(issued.auth_at);
+      await phone.request('/sessions/revoke', { sessionId: issued.id });
+      await expect(rotate(phone.tokens!.refreshToken)).rejects.toMatchObject({
+        status: 401,
+      });
+    });
+
+    it('upgrades a live older iOS session on native refresh and leaves other clients on their deadlines', async () => {
+      const { client: other } = await h.register();
+      const phone = h.client();
+      await phone.login('alice@example.test', password, 'Ultra Tasks (ios)');
+      const before = await session();
+      expect(before.expires_at).toBe(before.created_at + 1095 * DAY);
+      const renew = (refreshToken: string) =>
+        h.app.inject({
+          method: 'POST',
+          url: '/api/v2/accounts/sessions/refresh',
+          headers: { 'x-ultra-session': 'ios-keychain' },
+          payload: { refreshToken },
+        });
+      expect((await renew(phone.tokens!.refreshToken)).statusCode).toBe(200);
+      expect((await session()).idle_expires_at).toBe(NO_ABSOLUTE_EXPIRY);
+      const renewedOther = await renew(other.tokens!.refreshToken);
+      expect(renewedOther.statusCode).toBe(200);
+      freeze();
+      advance(181 * DAY);
+      expect((await renew(renewedOther.json().refreshToken)).statusCode).toBe(401);
     });
 
     it('issues 180-day idle and 1095-day absolute sessions and advertises sliding lifetimes', async () => {

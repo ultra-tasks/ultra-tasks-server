@@ -412,7 +412,8 @@ same, which should be confirmed before release.
 | Sessions list             | At most 100 rows: the caller's own session first, then the newest                              |
 | Recent-sign-in window     | 10 minutes since `auth_at`; refresh never updates `auth_at`                                    |
 
-- `idle_expires_at = min(expires_at, now + idle)` on issue and on every successful
+- The iOS app negotiates `iosKeychain` at authenticated sign-in. With the default server lifetimes, these sessions have no idle or absolute deadline. A native refresh upgrades a still-valid older iOS session. Custom server limits, revocation, single-use rotation, the live-session cap, and recent-authentication requirements still apply.
+- For sessions with deadlines, `idle_expires_at = min(expires_at, now + idle)` on issue and on every successful
   refresh. `expires_at` is set once, at issue, so refresh can never extend the absolute
   cap. Sessions issued before this release keep their stored expiry until their next
   refresh; refresh then recomputes only the idle value, so a pre-existing session still

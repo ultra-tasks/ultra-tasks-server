@@ -39,6 +39,7 @@ const ATTEMPTS_LIMIT = Prisma.raw(String(DEVICE_MAX_ATTEMPTS));
 
 /** What a sign-in request told the server about the calling device. */
 export interface DeviceTrust {
+  iosKeychain?: boolean;
   /** The client declared `deviceEmail` and the feature is on: record or refresh the device. */
   enabled: boolean;
   /** SHA-256 digest of the device token the client presented, if any. */
@@ -48,11 +49,13 @@ export const deviceTrustFrom = (
   input: { deviceToken?: string; clientFeatures?: string[] },
   featureOn: boolean,
 ): DeviceTrust => ({
+  ...(input.clientFeatures?.includes('iosKeychain') && { iosKeychain: true }),
   enabled: featureOn && !!input.clientFeatures?.includes('deviceEmail'),
   digest: input.deviceToken ? digest(input.deviceToken) : undefined,
 });
 
 export interface DeviceChallengeData {
+  iosKeychain?: boolean;
   deviceName: string;
   /** HMAC of the code, bound to this challenge and account; the code itself is never stored. */
   codeHmac: string;
@@ -276,6 +279,7 @@ export const issueTrustedSession = async (
     : undefined;
   const tokens = await issueSession(tx, config, accountId, deviceName, {
     deviceId: device?.id,
+    iosKeychain: trust.iosKeychain,
   });
   return { tokens, deviceToken: device?.token };
 };
@@ -352,6 +356,7 @@ export const startDeviceChallenge = async (
   config: UltraConfig,
   account: AccountRow,
   deviceName: string,
+  iosKeychain?: boolean,
 ) => {
   const now = Date.now();
   await spendDeviceMail(tx, account.id);
@@ -360,6 +365,7 @@ export const startDeviceChallenge = async (
   const code = newCode();
   const data: DeviceChallengeData = {
     deviceName,
+    ...(iosKeychain && { iosKeychain: true }),
     codeHmac: codeHmac(config, challengeDigest, account.id, code),
     resends: 0,
     resendAt: now + DEVICE_RESEND_COOLDOWN,

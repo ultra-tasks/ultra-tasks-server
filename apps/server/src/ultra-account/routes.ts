@@ -50,6 +50,7 @@ import {
   requireLiveSession,
   requireRecent,
   rotateRefresh,
+  isPersistentSession,
   newTotpSecret,
   encodePrivate,
   decodePrivate,
@@ -331,6 +332,7 @@ export const ultraAccountRoutes = async (
         newDeviceEmailVerification: deviceEmail,
         trustedDevices: true,
         sessionLifetime: 'sliding-v1',
+        iosKeychain: true,
       },
       requireTermsConsent: options.requireTermsConsent ?? false,
       hasOperatorTerms: options.hasOperatorTerms ?? false,
@@ -730,7 +732,14 @@ export const ultraAccountRoutes = async (
         z.object({ refreshToken: z.string().refine(isRefreshTokenShape) }).strict(),
       );
       const result = await withAccountStore(
-        transaction((tx) => rotateRefresh(tx, config, refreshToken)),
+        transaction((tx) =>
+          rotateRefresh(
+            tx,
+            config,
+            refreshToken,
+            req.headers['x-ultra-session'] === 'ios-keychain',
+          ),
+        ),
       );
       if (!result) throw new AccountError(401);
       return result;
@@ -1067,6 +1076,7 @@ export const ultraAccountRoutes = async (
       );
       return issueSession(tx, config, account.id, session.device_name, {
         deviceId: live.device_id,
+        iosKeychain: isPersistentSession(live),
       });
     });
   });

@@ -23,6 +23,7 @@ export const clientUpdateRequired = (): AccountError =>
 
 /** Stored with an MFA challenge so the device is recorded once the second factor passes. */
 export interface MfaLoginData {
+  iosKeychain?: boolean;
   deviceName: string;
   deviceEmail?: boolean;
   deviceDigest?: string;
@@ -32,13 +33,15 @@ export const mfaLoginData = (deviceName: string, trust: DeviceTrust): MfaLoginDa
     ? {
         deviceName,
         deviceEmail: true,
+        ...(trust.iosKeychain && { iosKeychain: true }),
         ...(trust.digest ? { deviceDigest: trust.digest } : {}),
       }
-    : { deviceName };
+    : { deviceName, ...(trust.iosKeychain && { iosKeychain: true }) };
 /** The feature may have been switched off since the challenge was created: then no device is recorded. */
 export const mfaTrust = (data: MfaLoginData, featureOn: boolean): DeviceTrust => ({
   enabled: featureOn && data.deviceEmail === true,
   digest: data.deviceDigest,
+  iosKeychain: data.iosKeychain,
 });
 
 /** A session body: tokens, the account and, when newly trusted, the device token. */
@@ -108,7 +111,13 @@ export const decideLogin = async (
   ) {
     if (!trust.enabled) throw clientUpdateRequired();
     await assertSessionCapacity(tx, account.id);
-    const pending = await startDeviceChallenge(tx, config, account, deviceName);
+    const pending = await startDeviceChallenge(
+      tx,
+      config,
+      account,
+      deviceName,
+      trust.iosKeychain,
+    );
     return { kind: 'email', email: account.email, ...pending };
   }
   return {

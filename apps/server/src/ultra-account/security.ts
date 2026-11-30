@@ -103,6 +103,23 @@ export const NO_ABSOLUTE_EXPIRY = 8_640_000_000_000_000;
 export const sessionIdleMs = (config: UltraConfig): number =>
   (config.sessionIdleDays ?? SESSION_IDLE_DAYS) * DAY;
 const idleWindow = sessionIdleMs;
+// The iOS app supplies this label during authenticated sign-in (including browser
+// approval and MFA). It selects a session lifetime, never an authentication factor.
+// Deployments with custom lifetime limits keep their configured policy.
+export const isPersistentSession = (
+  row: Pick<SessionRow, 'expires_at' | 'idle_expires_at'>,
+): boolean =>
+  Number(row.expires_at) === NO_ABSOLUTE_EXPIRY &&
+  Number(row.idle_expires_at) === NO_ABSOLUTE_EXPIRY;
+const persistentIosSession = (
+  config: UltraConfig,
+  deviceName: string,
+  requested?: boolean,
+): boolean =>
+  requested === true &&
+  deviceName === 'Ultra Tasks (ios)' &&
+  (config.sessionIdleDays ?? SESSION_IDLE_DAYS) === SESSION_IDLE_DAYS &&
+  (config.sessionMaxDays ?? SESSION_MAX_DAYS) === SESSION_MAX_DAYS;
 /**
  * A live session with no sign-in or refresh for this long may be retired to make room for a new
  * one at the live-session cap. Sessions active within it are never retired.
@@ -254,7 +271,7 @@ export const issueSession = async (
   config: UltraConfig,
   accountId: string,
   deviceName: string,
-  options: { deviceId?: string | null } = {},
+  options: { deviceId?: string | null; iosKeychain?: boolean } = {},
 ) => {
   const id = crypto.randomUUID();
   const now = Date.now();
@@ -264,7 +281,13 @@ export const issueSession = async (
     Prisma.sql`DELETE FROM ultra_sessions s WHERE s.expires_at<${BigInt(now)} OR s.idle_expires_at<${BigInt(now)} OR (s.revoked=true AND ${sessionActivity}<${BigInt(now - REVOKED_SESSION_RETENTION)})`,
   );
   await makeSessionRoom(db, accountId, now);
-  const { expiresAt, idleExpiresAt } = sessionLimits(config, now);
+  const { expiresAt, idleExpiresAt } = persistentIosSession(
+    config,
+    deviceName,
+    options.iosKeychain,
+  )
+    ? { expiresAt: NO_ABSOLUTE_EXPIRY, idleExpiresAt: NO_ABSOLUTE_EXPIRY }
+    : sessionLimits(config, now);
   await db.$executeRaw(
     Prisma.sql`INSERT INTO ultra_sessions(id,account_id,device_name,created_at,auth_at,expires_at,idle_expires_at,device_id,refresh_generation,refreshed_at) VALUES (${id},${accountId},${deviceName},${BigInt(now)},${BigInt(now)},${BigInt(expiresAt)},${BigInt(idleExpiresAt)},${options.deviceId ?? null},0,${BigInt(now)})`,
   );
@@ -312,9 +335,25 @@ const advance = async (
   session: SessionRow,
   generation: number,
   now: number,
+  iosKeychain: boolean,
 ) => {
+  // Only reached after the current credential and both stored deadlines passed
+  // validation. This upgrades live sessions from earlier iOS builds in place.
+  const persistent = persistentIosSession(
+    config,
+    session.device_name,
+    isPersistentSession(session) || iosKeychain,
+  );
+  const expiresAt = persistent
+    ? NO_ABSOLUTE_EXPIRY
+    : isPersistentSession(session)
+      ? sessionLimits(config, now).expiresAt
+      : Number(session.expires_at);
+  const idleExpiresAt = persistent
+    ? NO_ABSOLUTE_EXPIRY
+    : Math.min(expiresAt, renewedIdleExpiry(config, session, now));
   await tx.$executeRaw(
-    Prisma.sql`UPDATE ultra_sessions SET refresh_generation=${generation},refreshed_at=${BigInt(now)},idle_expires_at=${BigInt(renewedIdleExpiry(config, session, now))} WHERE id=${session.id}`,
+    Prisma.sql`UPDATE ultra_sessions SET refresh_generation=${generation},refreshed_at=${BigInt(now)},expires_at=${BigInt(expiresAt)},idle_expires_at=${BigInt(idleExpiresAt)} WHERE id=${session.id}`,
   );
   return issueTokens(tx, config, session, generation);
 };
@@ -328,16 +367,22 @@ const advance = async (
  * "lost-response case"). The caller must run this inside a transaction and commit the null that
  * follows a revocation.
  */
-export const rotateRefresh = (tx: UltraDb, config: UltraConfig, refreshToken: string) =>
+export const rotateRefresh = (
+  tx: UltraDb,
+  config: UltraConfig,
+  refreshToken: string,
+  iosKeychain = false,
+) =>
   isGenerationToken(refreshToken)
-    ? rotateGeneration(tx, config, refreshToken)
-    : rotateLegacy(tx, config, refreshToken);
+    ? rotateGeneration(tx, config, refreshToken, iosKeychain)
+    : rotateLegacy(tx, config, refreshToken, iosKeychain);
 
 /** Version 2: the token names its session and generation, and the session row holds the latest. */
 const rotateGeneration = async (
   tx: UltraDb,
   config: UltraConfig,
   refreshToken: string,
+  iosKeychain: boolean,
 ) => {
   // A forged or garbled token stops here, before any read or write.
   const claimed = parseRefresh(config, refreshToken);
@@ -353,7 +398,7 @@ const rotateGeneration = async (
     return null;
   }
   if (current >= MAX_REFRESH_GENERATION) return null;
-  return advance(tx, config, session, current + 1, now);
+  return advance(tx, config, session, current + 1, now, iosKeychain);
 };
 
 /**
@@ -362,7 +407,12 @@ const rotateGeneration = async (
  * holds version 2 tokens only. The session row is locked before the receipt, so two rotations of
  * one session queue instead of deadlocking.
  */
-const rotateLegacy = async (tx: UltraDb, config: UltraConfig, refreshToken: string) => {
+const rotateLegacy = async (
+  tx: UltraDb,
+  config: UltraConfig,
+  refreshToken: string,
+  iosKeychain: boolean,
+) => {
   const hash = digest(refreshToken);
   const found = await one<{ session_id: string }>(
     tx,
@@ -386,7 +436,7 @@ const rotateLegacy = async (tx: UltraDb, config: UltraConfig, refreshToken: stri
   await tx.$executeRaw(
     Prisma.sql`UPDATE ultra_refresh_tokens SET used=true WHERE digest=${hash}`,
   );
-  return advance(tx, config, session, 0, now);
+  return advance(tx, config, session, 0, now, iosKeychain);
 };
 export const authenticateAccount = async (
   db: UltraDb,

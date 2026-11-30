@@ -97,6 +97,7 @@ export const registerDeviceRoutes = ({
         if (!data || (await factors(tx, account.id)).length) return null;
         return openSession(tx, config, account, data.deviceName, {
           enabled: deviceEmail,
+          iosKeychain: data.iosKeychain,
         });
       });
       if (!result) throw new AccountError(401, 'Invalid or expired verification code');
