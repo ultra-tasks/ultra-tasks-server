@@ -69,9 +69,8 @@ export async function pageRoutes(fastify: FastifyInstance) {
       `);
       } catch (err) {
         Logger.error(`Verification error: ${errorMessage(err)}`);
-        // Escape the error message to prevent XSS
-        const safeError = escapeHtml(errorMessage(err));
-        return reply.status(400).send(`Verification failed: ${safeError}`);
+        // Return a generic failure; internal error details belong only in the log.
+        return reply.status(400).send('Verification failed. Please try again.');
       }
     },
   );
