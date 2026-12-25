@@ -434,6 +434,26 @@ describe('Email Verification Page', () => {
     expect(response.body).toContain('Verification failed');
   });
 
+  it('should not expose internal error details to unauthenticated callers', async () => {
+    vi.doMock('../src/auth', () => ({
+      verifyEmail: vi
+        .fn()
+        .mockRejectedValue(new Error('Internal verification failure: private database')),
+    }));
+
+    const { pageRoutes } = await import('../src/pages');
+    app = Fastify();
+    await app.register(pageRoutes, { prefix: '/' });
+    await app.ready();
+    const response = await app.inject({
+      method: 'GET',
+      url: '/verify-email?token=invalid-token',
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.body).toContain('Verification failed');
+    expect(response.body).not.toContain('private database');
+  });
+
   it('should return 400 when token is missing', async () => {
     const { pageRoutes } = await import('../src/pages');
 
