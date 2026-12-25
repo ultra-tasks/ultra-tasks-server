@@ -146,7 +146,12 @@ export class SnapshotGenerationService {
           snapshotSchemaVersion = CURRENT_SCHEMA_VERSION;
         }
 
-        const totalOpsToProcess = latestSeq - startSeq;
+        const totalOpsToProcess = await this._getReplaySpan(
+          tx,
+          userId,
+          startSeq,
+          latestSeq,
+        );
         if (totalOpsToProcess > MAX_OPS_FOR_SNAPSHOT) {
           throw new Error(
             `Too many operations to process (${totalOpsToProcess}). ` +
@@ -393,20 +398,13 @@ export class SnapshotGenerationService {
 
         await this._assertCachedSnapshotBaseReplayable(tx, userId, startSeq);
 
-        const totalOpsToProcess = targetSeq - startSeq;
+        const totalOpsToProcess = await this._getReplaySpan(
+          tx,
+          userId,
+          startSeq,
+          targetSeq,
+        );
         if (totalOpsToProcess > MAX_OPS_FOR_SNAPSHOT) {
-          // Classify deleted restore points before enforcing the replay budget,
-          // without fetching payloads for an otherwise oversized request.
-          if (startSeq === 0) {
-            const retainedOp = await tx.operation.findFirst({
-              where: { userId, serverSeq: { lte: targetSeq } },
-              orderBy: { serverSeq: 'asc' },
-              select: { serverSeq: true },
-            });
-            if (!retainedOp) {
-              throw new Error(`Target sequence ${targetSeq} is no longer available`);
-            }
-          }
           throw new Error(
             `Too many operations to process (${totalOpsToProcess}). ` +
               `Max: ${MAX_OPS_FOR_SNAPSHOT}.`,
@@ -481,6 +479,27 @@ export class SnapshotGenerationService {
     if (encryptedOpCount > 0) {
       throw new EncryptedOpsNotSupportedError(encryptedOpCount);
     }
+  }
+
+  /** A counter jump before the retained full-state base is not replay work.
+   * Keep the existing contiguous-history validation and payload budget.
+   */
+  private async _getReplaySpan(
+    tx: Prisma.TransactionClient,
+    userId: number,
+    startSeq: number,
+    targetSeq: number,
+  ): Promise<number> {
+    const span = targetSeq - startSeq;
+    if (span <= MAX_OPS_FOR_SNAPSHOT || startSeq !== 0) return span;
+    const retainedOp = await tx.operation.findFirst({
+      where: { userId, serverSeq: { lte: targetSeq } },
+      orderBy: { serverSeq: 'asc' },
+      select: { serverSeq: true },
+    });
+    if (!retainedOp)
+      throw new Error(`Target sequence ${targetSeq} is no longer available`);
+    return targetSeq - retainedOp.serverSeq + 1;
   }
 
   private async _assertCachedSnapshotBaseReplayable(

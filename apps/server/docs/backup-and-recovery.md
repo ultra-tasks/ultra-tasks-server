@@ -93,11 +93,12 @@ docker exec supersync-postgres psql -U supersync supersync \
 gunzip -c backups/supersync_accounts_YYYYMMDD_HHMMSS.sql.gz | \
   docker exec -i supersync-postgres psql -U supersync supersync
 
-# 4. Check the accounts are back, then start the server
+# 4. Check the accounts are back
 docker exec supersync-postgres psql -U supersync supersync -c 'SELECT count(*) FROM users'
-docker compose start supersync
 
-# 5. That's it — clients will re-sync automatically when they connect
+# 5. Follow the legacy change-counter procedure below before starting.
+# 6. Start the server.
+docker compose start supersync
 ```
 
 On a new host, run `./scripts/deploy.sh` first so the database schema exists,
@@ -109,6 +110,24 @@ then follow the same steps.
 - Clients hold the complete data — they are the authoritative source
 - Produces a clean, consistent server state
 - Verified by e2e tests (`supersync-server-backup-revert.spec.ts`)
+
+### Legacy SuperSync change counter after either restore
+
+This section applies **only** to the legacy SuperSync `user_sync_state` / `operations` database. Do not apply it to the Ultra Tasks native private-account scopes (`ultra_scopes`), which verify history using mutation identities and receipts; see [Native sync](native-sync.md).
+
+A database restore can set a legacy account's last sequence back. A device that saw a higher number before the restore then silently skips new operations whose numbers are reused. Keep the server stopped until the new allocation counter is strictly above the largest sequence any affected device could have seen.
+
+Determine a verified upper bound from surviving pre-restore records and devices. In this **example** SQL, replace `100000000` with a safe upper bound greater than every such sequence, within PostgreSQL's signed integer limit. The clock provides another floor, not a proof of the prior maximum. Never use the example value without verification; if the high-water mark cannot be established, do not resume automatic legacy sync until an operator has recovered from a trusted complete device and coordinated the clients. Do not reset or overwrite live data blindly.
+
+```bash
+docker exec supersync-postgres psql -v ON_ERROR_STOP=1 -U supersync supersync -c \
+  "INSERT INTO user_sync_state (user_id, last_seq)
+   SELECT id, GREATEST(100000000, (extract(epoch FROM now()) - 1700000000)::int) FROM users
+   ON CONFLICT (user_id) DO UPDATE
+   SET last_seq = GREATEST(user_sync_state.last_seq, EXCLUDED.last_seq)"
+```
+
+Run the change-counter procedure before any device reconnects. It never lowers a restored counter. The accompanying server fixes let the old-operation sweep skip the empty sequence range and let historical snapshot generation start at the first retained operation after an accounts-only restore. A full restore with earlier retained history may still exceed the replay budget or fail contiguous-history validation, and monitoring that counts sequence numbers may overestimate growth. The counter change cannot recover operations already missing from the backup.
 
 ### Fallback: Full Database Restore
 
@@ -130,14 +149,15 @@ gunzip -c backups/supersync_YYYYMMDD_HHMMSS.sql.gz | \
 docker exec -i supersync-postgres psql -U supersync supersync \
   -c 'TRUNCATE capture_items, capture_grants, capture_keys, capture_auth, capture_connect_codes'
 
-# 4. Restart the server
+# 4. Follow the legacy change-counter procedure above before restarting.
+# 5. Restart the server
 docker compose start supersync
 ```
 
 > **Note:** The database name (`supersync` above) must match your deployment's
 > `POSTGRES_DB` setting. Check your `.env` or `docker-compose.yml` for the actual value.
 
-**Known limitation:** If clients reconnect after a full restore, the server's existing `SYNC_IMPORT` operation can conflict with the client's gap detection mechanism (`SYNC_IMPORT_EXISTS` error). To resolve this, use the "Reset Account" feature in the app to clear server sync data, then re-sync.
+**Known limitation:** A full restore does not automatically resend changes made after the backup. They may remain only on the devices that already had them. If a trusted complete device exists, coordinate recovery using the legacy Reset Account procedure; do not reset from a stale or incomplete device.
 
 ### Recovery Decision Tree
 
@@ -303,4 +323,5 @@ The backup recovery scenarios are covered by automated tests in `e2e/tests/sync/
 1. **Complete data loss** — server wiped, single client recovers all data
 2. **Partial revert** — server reverted to older state, client preserves local data
 3. **Accounts-only restore** — recommended recovery path with multi-client convergence
-4. **Mixed encrypted/plaintext history** — fail closed, then recover through an encrypted trusted-client Force Overwrite
+4. **Device that returns later** — after either restore and the change-counter step, it receives every new change
+5. **Mixed encrypted/plaintext history** — fail closed, then recover through an encrypted trusted-client Force Overwrite
