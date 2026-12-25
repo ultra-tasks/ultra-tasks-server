@@ -50,9 +50,11 @@ describe('Public calendar through the real Angular app and account server', () =
       await page.locator('add-task-bar.global .main-input').fill('Confidential meeting');
       await page.locator('.e2e-add-task-submit').click();
       await page.keyboard.press('Escape');
-      await ui(
-        page.locator('task').filter({ hasText: 'Confidential meeting' }),
-      ).toBeVisible();
+      const task = page.locator('task').filter({ hasText: 'Confidential meeting' });
+      // Entering/leaving list rows can briefly share the same task ID during
+      // animation. Wait for the unique row; persistent duplicates still fail.
+      await ui(task).toHaveCount(1);
+      await ui(task).toBeVisible();
       await page.goto(origin + '/#/native-sync');
       const form = page.locator('calendar-publications');
       await form.locator('summary').click();
@@ -82,7 +84,7 @@ describe('Public calendar through the real Angular app and account server', () =
       expect(initial).not.toContain('Confidential');
       expect(initial).toContain('VALUE=DATE');
       await page.goto(origin + '/#/tag/TODAY/tasks');
-      const task = page.locator('task').filter({ hasText: 'Confidential meeting' });
+      await ui(task).toHaveCount(1);
       await task.locator('done-toggle').click();
       await expect
         .poll(async () => (await (await fetch(url)).text()).includes('BEGIN:VEVENT'), {
@@ -90,6 +92,7 @@ describe('Public calendar through the real Angular app and account server', () =
           interval: 1000,
         })
         .toBe(false);
+      await ui(task).toHaveCount(1);
       await task.locator('done-toggle').click();
       const uid = initial.split('\r\n').find((line) => line.startsWith('UID:'))!;
       await expect
