@@ -53,6 +53,8 @@ jobs:
           ULTRA_AUTH_TEST_DATABASE_URL: postgresql://auth_test:isolated_auth_test@localhost:5432/auth_test
         run: npm run quiet -- test:better-auth:postgres
       - run: npm run quiet -- test:server
+      - name: Legacy HTTP and WebSocket ticket acceptance
+        run: npm exec -w @ultra-tasks/server -- vitest run --config vitest.integration.config.ts tests/integration/websocket-ticket.integration.spec.ts --maxWorkers=1
       - run: npm audit --omit=dev --audit-level=high
       - name: Install isolated test browser
         run: npx playwright install --with-deps chromium

@@ -20,7 +20,7 @@ vi.mock('../src/logger', () => ({
   },
 }));
 
-import { verifyToken, revokeAllTokens } from '../src/auth';
+import { verifyToken, verifyAccountTokenVersion, revokeAllTokens } from '../src/auth';
 import { authCache } from '../src/auth-cache';
 import { prisma } from '../src/db';
 
@@ -93,6 +93,30 @@ describe('auth verification cache', () => {
     await verifyToken(token);
 
     expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a previously issued ticket after account token replacement', async () => {
+    vi.mocked(prisma.user.findUnique).mockResolvedValue({
+      id: 1,
+      tokenVersion: 2,
+      isVerified: 1,
+    } as any);
+    await expect(verifyToken(createToken(2))).resolves.toMatchObject({ valid: true });
+    await expect(verifyAccountTokenVersion(1, 2)).resolves.toEqual({ valid: true });
+    expect(prisma.user.findUnique).toHaveBeenCalledTimes(1);
+
+    vi.mocked(prisma.user.update).mockResolvedValue({} as any);
+    await revokeAllTokens(1);
+    vi.mocked(prisma.user.findUnique).mockResolvedValue({
+      id: 1,
+      tokenVersion: 3,
+      isVerified: 1,
+    } as any);
+
+    await expect(verifyAccountTokenVersion(1, 2)).resolves.toMatchObject({
+      valid: false,
+    });
+    await expect(verifyAccountTokenVersion(1, 3)).resolves.toEqual({ valid: true });
   });
 
   it('should not re-cache a token when invalidation happens during verification', async () => {

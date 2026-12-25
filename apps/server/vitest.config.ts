@@ -45,6 +45,8 @@ export default defineConfig({
       'tests/integration/migrate-deploy-lock-retry.integration.spec.ts',
       'tests/integration/migrate-deploy-orphan-cleanup.integration.spec.ts',
       'tests/integration/capture-claim-race.integration.spec.ts',
+      // Real socket test supplies its own auth mocks, without default setup.
+      'tests/integration/websocket-ticket.integration.spec.ts',
     ],
   },
 });
