@@ -1,9 +1,29 @@
 import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
-import { chromium, expect as ui, type Browser } from '@playwright/test';
+import { chromium, expect as ui, type Browser, type Locator } from '@playwright/test';
 import fastifyStatic from '@fastify/static';
 import { resolve } from 'node:path';
 import { createHarness, password } from './ultra-account.helper';
 import { submitAppAccountSignIn, waitForAppAccountSync } from './app-account-ui.helper';
+
+// The list can temporarily render entering and leaving copies of one task.
+// Observe count, visibility and animation state together; two separate assertions
+// can pass the count before the duplicate is mounted for the transition.
+const waitForUniqueSettledTask = async (task: Locator): Promise<void> => {
+  await ui
+    .poll(() =>
+      task.evaluateAll((rows) => {
+        const row = rows[0];
+        return (
+          rows.length === 1 &&
+          row instanceof HTMLElement &&
+          row.getClientRects().length > 0 &&
+          getComputedStyle(row).visibility === 'visible' &&
+          !row.closest('.ng-animating')
+        );
+      }),
+    )
+    .toBe(true);
+};
 
 describe('Public calendar through the real Angular app and account server', () => {
   let h: Awaited<ReturnType<typeof createHarness>>;
@@ -51,10 +71,7 @@ describe('Public calendar through the real Angular app and account server', () =
       await page.locator('.e2e-add-task-submit').click();
       await page.keyboard.press('Escape');
       const task = page.locator('task').filter({ hasText: 'Confidential meeting' });
-      // Entering/leaving list rows can briefly share the same task ID during
-      // animation. Wait for the unique row; persistent duplicates still fail.
-      await ui(task).toHaveCount(1);
-      await ui(task).toBeVisible();
+      await waitForUniqueSettledTask(task);
       await page.goto(origin + '/#/native-sync');
       const form = page.locator('calendar-publications');
       await form.locator('summary').click();
@@ -84,7 +101,7 @@ describe('Public calendar through the real Angular app and account server', () =
       expect(initial).not.toContain('Confidential');
       expect(initial).toContain('VALUE=DATE');
       await page.goto(origin + '/#/tag/TODAY/tasks');
-      await ui(task).toHaveCount(1);
+      await waitForUniqueSettledTask(task);
       await task.locator('done-toggle').click();
       await expect
         .poll(async () => (await (await fetch(url)).text()).includes('BEGIN:VEVENT'), {
@@ -92,7 +109,7 @@ describe('Public calendar through the real Angular app and account server', () =
           interval: 1000,
         })
         .toBe(false);
-      await ui(task).toHaveCount(1);
+      await waitForUniqueSettledTask(task);
       await task.locator('done-toggle').click();
       const uid = initial.split('\r\n').find((line) => line.startsWith('UID:'))!;
       await expect
